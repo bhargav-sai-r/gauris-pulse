@@ -27,7 +27,8 @@ Once installed it opens full screen from its own icon. Long-press the icon for s
 - **For you** takes turns between topics and between articles and videos, so no single topic or format takes over.
 - **Trending:** when several sources cover the same story, their posts merge into one post. It gets a 🔥 badge and "Also on" links to each version.
 - **Top stories:** a row of the biggest stories and videos from the last 36 hours.
-- **Fresh first:** posts from the last 48 hours come first, then the rest of the week. Anything older sits below a "You're all caught up" divider.
+- **New to you first:** the app remembers, on this device and for 7 days, which posts you have scrolled past. Each refresh starts with posts you haven't seen, newest first. Posts you've seen, and anything older than a week, sit below a "You're all caught up" divider.
+- **Refreshing:** pull down or tap refresh to fetch what's new. Reopening the app after 5 minutes or more refreshes it automatically.
 
 ## Sources
 
@@ -43,7 +44,9 @@ Run `python3 scrape.py` to check that a new source parses.
 
 ## How the scraping works
 
-A GitHub Action runs `scrape.py` every 20 minutes and commits a fresh `feed.json`. The page loads that snapshot instantly.
+A GitHub Action runs `scrape.py` every 15 minutes and commits a fresh `feed.json`, and the page loads that snapshot instantly.
+
+GitHub's own timer is unreliable on new repos and can skip hours. To get around that, each run keeps scraping every 15 minutes for about 5.5 hours and then starts the next run itself. A backup timer restarts the chain if it ever stops. Runs on public repos are free.
 
 On refresh, the page then tries to scrape every source live from your browser and merges whatever arrives on top of the snapshot. YouTube and most news sites block direct browser requests, so a live refresh mostly comes from a free relay, which limits how many requests it accepts. The snapshot is what keeps the feed full.
 

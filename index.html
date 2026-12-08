@@ -600,6 +600,9 @@ html[data-theme="dark"] .textcard.v2{background:#1c1712!important;color:#f5ede4}
 (() => {
 "use strict";
 
+/* ================= app config (the only part that differs between Pulse and Gauri's Pulse) ================= */
+const APP = "gpulse";          // storage + cache prefix
+const OWNER = "Gauri";         // name in the greeting ("" for none)
 /* ================= config ================= */
 const SOURCES = JSON.parse(document.getElementById("sources").textContent);
 const SRC = Object.fromEntries(SOURCES.map(s => [s.id, s]));
@@ -652,16 +655,23 @@ const S = {
   view: "home",
   pending: 0,                // items that arrived after the current shuffle
   loading: false,
-  seenStories: new Set(JSON.parse(SS.getItem("gpulse_seen") || "[]")),
-  liked: new Map(JSON.parse(SS.getItem("gpulse_liked") || "[]")),
-  saved: new Map(JSON.parse(SS.getItem("gpulse_saved") || "[]")),
+  seenStories: new Set(JSON.parse(SS.getItem(APP + "_seen") || "[]")),
+  liked: new Map(JSON.parse(SS.getItem(APP + "_liked") || "[]")),
+  saved: new Map(JSON.parse(SS.getItem(APP + "_saved") || "[]")),
   savedLayout: "grid",
   snapshotAt: null,
 };
+// Posts you've already scrolled past (kept 7 days on this device), so every refresh leads with what's new to you.
+const SEEN_KEY = () => APP + "_seenposts";
+S.seen = new Map(JSON.parse(LS.getItem(SEEN_KEY()) || "[]").filter(([, t]) => Date.now() - t < 7 * 864e5));
+const isSeen = it => S.seen.has(it.link);
+let seenSaveT;
+const markSeen = link => { if (!link || S.seen.has(link)) return; S.seen.set(link, Date.now()); clearTimeout(seenSaveT);
+  seenSaveT = setTimeout(() => LS.setItem(SEEN_KEY(), JSON.stringify([...S.seen].slice(-4000))), 800); };
 const persist = () => {
-  SS.setItem("gpulse_liked", JSON.stringify([...S.liked]));
-  SS.setItem("gpulse_saved", JSON.stringify([...S.saved]));
-  SS.setItem("gpulse_seen", JSON.stringify([...S.seenStories]));
+  SS.setItem(APP + "_liked", JSON.stringify([...S.liked]));
+  SS.setItem(APP + "_saved", JSON.stringify([...S.saved]));
+  SS.setItem(APP + "_seen", JSON.stringify([...S.seenStories]));
 };
 
 /* ================= helpers ================= */
@@ -748,12 +758,15 @@ function mk(src, o) {
     img = `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`;
     text = ytText(text);
     title = title.replace(/(\s+#[^\s#]+)+\s*$/, "").trim() || title;   // drop trailing #hashtags
+  } else if (/Points:\s*\d+/.test(text)) {   // Hacker News: lift points / comments out of the boilerplate
+    o = { ...o, score: +/Points:\s*(\d+)/.exec(text)[1], scoreLabel: "points", comments: +(/# Comments:\s*(\d+)/.exec(text) || [0, 0])[1] };
+    text = text.replace(/Article URL:.*$/, "").trim();
   } else if (/news\.google\.com/.test(src.url)) {
     const g = /^(.*\S)\s+-\s+([^-]{2,60})$/.exec(title); if (g && !by) { title = g[1]; by = g[2].trim(); }
     text = "";
   }
   return { src: src.id, title, link, date: typeof o.date === "number" ? o.date : parseDate(o.date), img, text: text.slice(0, 600),
-    score: +o.score || 0, scoreLabel: o.scoreLabel || "", kind, vid, by };
+    score: +o.score || 0, scoreLabel: o.scoreLabel || "", comments: +o.comments || 0, kind, vid, by };
 }
 // Route 1: rss2json (adds CORS, returns JSON). Free, no key, 10 newest items per feed.
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -791,6 +804,10 @@ function parseXml(src, xml) {
   });
 }
 const viaDirect = async src => parseXml(src, await getText(src.url));
+async function viaHF(src) {     // Hugging Face daily papers (JSON API with CORS)
+  const d = await getText(src.url, true);
+  return d.slice(0, 20).map(p => mk(src, { title: p.title || p.paper?.title, link: "https://huggingface.co/papers/" + (p.paper?.id || ""), date: p.publishedAt, img: p.thumbnail, text: p.summary || p.paper?.summary, score: p.paper?.upvotes, scoreLabel: "upvotes" }));
+}
 const viaAllOrigins = async src => parseXml(src, await getText("https://api.allorigins.win/raw?url=" + encodeURIComponent(src.url), false, 6000));
 
 const viaOwnProxy = async src => parseXml(src, await getText(PROXY + encodeURIComponent(src.url)));
@@ -798,7 +815,7 @@ const viaOwnProxy = async src => parseXml(src, await getText(PROXY + encodeURICo
 const breaker = { rss2json: 0, proxy: 0 };
 async function scrapeSource(src) {
   S.status[src.id] = { ...(S.status[src.id] || {}), state: "loading" };
-  const routes = [
+  const routes = src.type === "hf" ? [["direct", viaHF]] : [
     ...(PROXY ? [["live", viaOwnProxy]] : []),
     ...(src.kind === "yt" ? [] : [["direct", viaDirect]]),
     ["rss2json", viaRss2json],
@@ -831,8 +848,9 @@ async function loadSnapshot() {
   } catch { return 0; }
 }
 
-async function refresh() {
+async function refresh(manual = true) {
   if (S.loading) return;
+  const before = new Set(S.items.keys());
   S.loading = true;
   setProgress(0); spinRefresh(true);
   const firstPaint = S.items.size === 0;
@@ -869,11 +887,14 @@ async function refresh() {
   };
   await Promise.all(Array.from({ length: PROXY ? 8 : CONCURRENCY }, worker));
   S.loading = false; spinRefresh(false); setProgress(1);
-  const ok = Object.values(S.status).filter(s => s.state === "ok").length;
-  if (!painted || firstPaint) { reshuffle(); render(); hideNewPill(); }
+  const added = [...S.items.keys()].filter(k => !before.has(k)).length;
+  // A refresh you asked for redraws with the newest, unseen posts on top. One that ran on its own
+  // (app reopened) only redraws if you're at the top, otherwise it offers the "New posts" pill.
+  if (!painted || firstPaint || ((manual || scrollY < 300) && S.view === "home" && !$("#shv").classList.contains("on"))) { reshuffle(); render(); hideNewPill(); }
+  else if (added) { S.pending = added; showNewPill(); }
   renderRight();
-  const live = Object.values(S.status).filter(s => s.state === "ok" && s.via !== "snapshot").length;
-  if (!S.items.size) renderEmpty(); else toast(`${live} sources scraped live · ${ok - live} from snapshot · ${S.items.size} stories`);
+  if (!S.items.size) renderEmpty();
+  else if (!firstPaint) toast(added ? `${added} new posts · updated ${ago(S.snapshotAt)} ago` : `You're up to date · feed updated ${ago(S.snapshotAt) === "now" ? "just now" : ago(S.snapshotAt) + " ago"}`);
 }
 
 /* ================= ordering ================= */
@@ -919,7 +940,8 @@ function heat(it) {
   const age = it.date ? (Date.now() - it.date) / H : 96;
   let h = Math.exp(-age / 30);                                     // freshness: ~0.45 at a day old
   h += Math.min(1, (coverage(it) - 1) * 0.3);                       // several outlets on it = big story
-  if (it.score) h += Math.max(0, Math.log10(it.score + 1) - 3) / 3.5;   // views: 100K ≈ +0.57, 1M ≈ +0.86
+  if (it.score) h += it.scoreLabel === "views" ? Math.max(0, Math.log10(it.score + 1) - 3) / 3.5    // 100K views ≈ +0.57
+    : it.scoreLabel === "points" ? Math.log10(it.score + 1) / 3.5 : Math.log10(it.score + 1) / 2.5;   // HN points, HF upvotes
   if (it.img) h += 0.15;
   return h;
 }
@@ -967,9 +989,12 @@ function reshuffle() {
   const all2 = Object.values(by).flatMap(l => l.sort((a, b) => b.date - a.date).slice(0, q ? 50 : PER_SOURCE));
   const age = i => i.date ? Date.now() - i.date : Infinity;
   const shorts = all2.filter(i => i.kind === "short");
-  S.shorts = [...diversify(shorts.filter(i => age(i) < 7 * 864e5)), ...shorts.filter(i => age(i) >= 7 * 864e5).sort((a, b) => b.date - a.date)];
+  const newShort = i => age(i) < 7 * 864e5 && !isSeen(i);
+  S.shorts = [...diversify(shorts.filter(newShort)), ...shorts.filter(i => !newShort(i)).sort((a, b) => b.date - a.date)];
   const keep = S.format === "short" ? [] : all2.filter(i => i.kind !== "short" && (S.format === "all" || i.kind === S.format));
-  const fresh = keep.filter(i => age(i) < 48 * H), week = keep.filter(i => age(i) >= 48 * H && age(i) < 7 * 864e5), older = keep.filter(i => age(i) >= 7 * 864e5);
+  const recent = keep.filter(i => age(i) < 7 * 864e5 && (q || !isSeen(i)));
+  const fresh = recent.filter(i => age(i) < 48 * H), week = recent.filter(i => age(i) >= 48 * H);
+  const older = keep.filter(i => !recent.includes(i));   // seen before, or older than a week
   // Lanes per topic × format (articles / videos), taken round-robin, so neither news nor video channels crowd the rest out.
   const kinds = S.format === "all" ? ["article", "video"] : [S.format];
   const topics = S.topic === "all" ? TOPICS.filter(t => t.id !== "all").map(t => t.id) : [S.topic];
@@ -984,8 +1009,8 @@ function reshuffle() {
     S.order = smooth(rr);
   }
   S.olderStart = S.order.length;
-  S.order.push(...older.sort((a, b) => b.date - a.date));
-  S.top = q ? [] : keep.filter(i => age(i) < 36 * H && (coverage(i) > 1 || i.score >= 100000 || age(i) < 4 * H))
+  S.order.push(...older.sort((a, b) => (isSeen(a) - isSeen(b)) || b.date - a.date));
+  S.top = q ? [] : keep.filter(i => !isSeen(i) && age(i) < 36 * H && (coverage(i) > 1 || (i.scoreLabel === "views" ? i.score >= 100000 : i.scoreLabel === "points" ? i.score >= 150 : i.score >= 20) || age(i) < 4 * H))
     .sort((a, b) => heat(b) - heat(a));
   { const per = {}; S.top = S.top.filter(i => S.topic !== "all" || (per[SRC[i.src].topic] = (per[SRC[i.src].topic] || 0) + 1) <= 2).slice(0, 10); }   // at most 2 per topic in For you
   S.shown = 0; S.pending = 0;
@@ -1015,9 +1040,10 @@ function chipsHtml() {
 function helloHtml() {
   const hr = new Date().getHours();
   const g = hr < 5 ? "Still up" : hr < 12 ? "Good morning" : hr < 17 ? "Good afternoon" : "Good evening";
-  const day = [...S.items.values()].filter(i => i.date && Date.now() - i.date < 24 * H);
+  const day = [...S.items.values()].filter(i => i.date && Date.now() - i.date < 24 * H && !i.dupOf && !isSeen(i));
   const n = k => day.filter(i => i.kind === k).length;
-  return `<div class="hello"><b>${g}, Gauri ✨</b><small>${day.length ? `New in the last 24 hours: ${n("article")} articles · ${n("video")} videos · ${n("short")} Shorts` : "Fetching your feed…"}</small></div>`;
+  const fresh = S.snapshotAt ? ` · updated ${ago(S.snapshotAt) === "now" ? "just now" : ago(S.snapshotAt) + " ago"}` : "";
+  return `<div class="hello"><b>${g}${OWNER ? ", " + esc(OWNER) : ""} ✨</b><small>${S.items.size ? `New for you today: ${n("article")} articles · ${n("video")} videos · ${n("short")} Shorts${fresh}` : "Fetching your feed…"}</small></div>`;
 }
 function storySources() {
   const have = new Set([...S.items.values()].map(i => i.src));
@@ -1056,7 +1082,8 @@ function postHtml(it) {
   const sub = cov > 1 ? `<small class="hot">🔥 Trending · on ${cov} sites</small>` : `<small>${isVid ? "▶ Video · " : ""}${esc(it.by ? "via " + it.by : src.site)}</small>`;
   const [first, full] = hook(it.text, it.title);
   const social = [];
-  if (it.score >= 1000) social.push(`${fmt(it.score)} views`);
+  if (it.scoreLabel === "views") { if (it.score >= 1000) social.push(`${fmt(it.score)} views`); }
+  else if (it.score) social.push(`▲ ${fmt(it.score)} ${esc(it.scoreLabel)}${it.comments ? ` · ${fmt(it.comments)} comments` : ""}`);
   if (liked) social.push("Liked by you");
   const also = it.also?.length ? `<div class="also"><span>Also on</span>${it.also.slice(0, 6).map(a => `<a href="${esc(a.link)}" target="_blank" rel="noopener noreferrer" title="${esc(SRC[a.src].name)}: ${esc(a.title)}">${avatar(SRC[a.src])}<em>${esc(SRC[a.src].name)}</em></a>`).join("")}</div>` : "";
   return `<article class="post" data-link="${esc(it.link)}">
@@ -1101,7 +1128,7 @@ function topHtml() {
     return `<button class="topcard" data-top="${esc(it.link)}" style="${it.img ? "" : "background:" + cardGrad(it)}">
       ${it.img ? `<img src="${esc(it.img)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()">` : `<span class="tc-emoji big">${TOPIC_EMOJI[src.topic]}</span>`}
       <span class="tshade"></span>
-      <span class="tbadge">${cov > 1 ? `🔥 ${cov} sites` : it.kind === "video" ? (it.score >= 1000 ? `▶ ${fmt(it.score)} views` : "▶ NEW") : "NEW"}</span>
+      <span class="tbadge">${cov > 1 ? `🔥 ${cov} sites` : it.kind === "video" ? (it.score >= 1000 ? `▶ ${fmt(it.score)} views` : "▶ NEW") : it.score ? `▲ ${fmt(it.score)}` : "NEW"}</span>
       <span class="ttitle">${esc(it.title)}</span>
       <span class="tsrc">${esc(src.name)} · ${ago(it.date)}</span>
     </button>`;
@@ -1125,6 +1152,7 @@ function render() {
   }
   appendPage();
   observe();
+  $$(".topcard[data-top]").forEach(c => seenIO.observe(c));
 }
 const shortCard = (it, k, cls) => { const src = SRC[it.src]; return `<button class="${cls}" data-short="${k}" aria-label="Play Short: ${esc(it.title)}">
   <img src="${esc(it.img)}" alt="" loading="lazy" decoding="async"><span class="tshade"></span>
@@ -1141,10 +1169,11 @@ function appendPage() {
   const feed = $("#feed"); if (!feed) return;
   const next = S.order.slice(S.shown, S.shown + PAGE);
   feed.insertAdjacentHTML("beforeend", next.map((it, k) => (S.shown + k === S.olderStart && S.olderStart > 0
-    ? `<div class="caughtup"><div class="ring"><span>${icon("pulse")}</span></div><b>You're all caught up</b><small>You've seen everything from the past 7 days</small><div class="olderlab">Older posts</div></div>`
+    ? `<div class="caughtup"><div class="ring"><span>${icon("pulse")}</span></div><b>You're all caught up</b><small>You've seen everything new from the past 7 days</small><div class="olderlab">Seen before & older posts</div></div>`
     : "") + postHtml(it) + ((S.shown + k + 1) % 8 === 0 ? reelRow((S.shown + k + 1) / 8 - 1) : "")).join(""));
   S.shown += next.length;
   $$(".media img:not([data-w])", feed).forEach(wireImg);
+  $$(".post:not([data-o])", feed).forEach(p => { p.dataset.o = 1; seenIO.observe(p); });
   $$(".reel img:not([data-w])", feed).forEach(i => { i.dataset.w = 1; i.onerror = () => i.closest(".reelwrap")?.querySelectorAll(".reel").length > 3 ? i.closest(".reel").remove() : null; });
   if (S.shown >= S.order.length) {
     $("#sentinel").innerHTML = `<div class="endnote"><div class="ring"><span>${icon("pulse")}</span></div><b style="color:var(--text)">You're all caught up</b><br>That's all ${S.order.length} stories${S.topic !== "all" ? " in " + esc(TOPIC_NAME[S.topic]) : ""}.<br><button class="btn" data-act="refresh">Scrape again</button></div>`;
@@ -1168,6 +1197,12 @@ function wireImg(img) {
   const fail = () => { if (!it) return; img.remove(); box.style.aspectRatio = "4/5"; box.style.background = cardGrad(it); box.insertAdjacentHTML("afterbegin", textCard(it)); };
   if (img.complete && img.naturalWidth) ok(); else { img.onload = ok; img.onerror = fail; }
 }
+const seenT = new Map();
+const seenIO = new IntersectionObserver(es => es.forEach(e => {
+  const link = e.target.dataset.link || e.target.dataset.top;
+  if (e.isIntersecting) seenT.set(link, setTimeout(() => markSeen(link), 1000));
+  else clearTimeout(seenT.get(link));
+}), { threshold: 0.6 });
 let io;
 function observe() {
   io?.disconnect();
@@ -1211,7 +1246,7 @@ function renderRight() {
       const lab = x.state === "ok" ? `${x.count} · ${x.via}` : x.state === "err" ? "unreachable" : x.state === "loading" ? "loading…" : "";
       return `<button class="srcrow" data-story="${s.id}" style="width:100%;text-align:left">${avatar(s)}<span>${s.kind === "yt" ? "▶ " : ""}${esc(s.name)}</span><em class="${x.state === "err" ? "err" : ""}">${lab}</em></button>`;
     }).join("")}</div>`).join("") +
-    `<div class="foot">Curated for Gauri: 60 blogs and 60 YouTube channels (▶). Refreshed on every pull${S.snapshotAt ? `, on top of a server snapshot from ${ago(S.snapshotAt)} ago` : ""}. No AI, no accounts. Every link opens the original article or video.</div>`;
+    `<div class="foot">${OWNER ? `Curated for ${esc(OWNER)}: ` : ""}${SOURCES.filter(s => s.kind !== "yt").length} blogs and ${SOURCES.filter(s => s.kind === "yt").length} YouTube channels (▶). Refreshed on every pull${S.snapshotAt ? `, on top of a server snapshot from ${ago(S.snapshotAt)} ago` : ""}. No AI, no accounts. Every link opens the original article or video.</div>`;
 }
 
 /* ================= actions ================= */
@@ -1264,7 +1299,7 @@ function setTopic(t) {
 function applyTheme(t) {
   document.documentElement.dataset.theme = t;
   $$('meta[name="theme-color"]').forEach(m => m.setAttribute("content", t === "dark" ? "#000000" : "#ffffff"));
-  LS.setItem("gpulse_theme", t);
+  LS.setItem(APP + "_theme", t);
 }
 
 /* ================= video player (inline) ================= */
@@ -1290,6 +1325,7 @@ function openShorts(i) {
 }
 function showShort() {
   const it = SH.list[SH.i]; if (!it) return closeShorts();
+  markSeen(it.link);
   const src = SRC[it.src], liked = S.liked.has(it.link), saved = S.saved.has(it.link);
   $("#shbox").innerHTML = `
     <div class="shframe"><iframe src="${embed(it.vid, `&loop=1&playlist=${encodeURIComponent(it.vid)}`)}" title="${esc(it.title)}" allow="autoplay; encrypted-media; picture-in-picture; fullscreen" allowfullscreen></iframe></div>
@@ -1391,6 +1427,8 @@ document.addEventListener("click", e => {
   if (t.hasAttribute("data-share")) return share(link);
   if (t.hasAttribute("data-remove")) { (S.view === "saved" ? S.saved : S.liked).delete(link); persist(); updateCounts(); if (S.view === "liked") toggleLike(link, false); return renderList(); }
   if (t.hasAttribute("data-more")) { const cap = t.closest(".cap"); let ex = cap.querySelector(".ex"); if (!ex) { ex = document.createElement("div"); ex.className = "ex"; t.before(ex); } ex.textContent = t.dataset.full; t.remove(); return; }
+  if (t.dataset.top) markSeen(t.dataset.top);
+  if (t.matches(".readlink,.also a") || t.closest(".acts a")) markSeen(link);
   if (t.dataset.top) {
     const k = S.order.findIndex(i => i.link === t.dataset.top);
     if (k >= 0) { const [it] = S.order.splice(k, 1); S.order.unshift(it); if (k >= S.olderStart) S.olderStart++; }
@@ -1409,7 +1447,7 @@ document.addEventListener("click", e => {
   }
   const act = t.dataset.act;
   if (act === "install") { if (deferredInstall) { deferredInstall.prompt(); deferredInstall.userChoice.finally(() => { deferredInstall = null; showInstall(false); }); } return; }
-  if (act === "iosclose") { $("#iosbar").hidden = true; LS.setItem("gpulse_ios_tip", "1"); return; }
+  if (act === "iosclose") { $("#iosbar").hidden = true; LS.setItem(APP + "_ios_tip", "1"); return; }
   if (act === "refresh") { if (S.view !== "home") setView("home"); scrollTo({ top: 0 }); hideNewPill(); return refresh(); }
   if (act === "theme") return applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
   if (act === "search") {
@@ -1456,7 +1494,12 @@ $("#sv").addEventListener("touchend", e => {
   if (dy > 90 && Math.abs(dx) < 60) closeStory();
   else if (Math.abs(dx) > 70 && Math.abs(dy) < 60) dx < 0 ? nextSrc() : prevSrc();
 }, { passive: true });
-document.addEventListener("visibilitychange", () => { SV.paused = document.hidden; });
+let hiddenAt = 0;
+document.addEventListener("visibilitychange", () => {
+  SV.paused = document.hidden;
+  if (document.hidden) hiddenAt = Date.now();
+  else if (hiddenAt && Date.now() - hiddenAt > 5 * 6e4) refresh(false);   // back after 5+ min: fetch what's new
+});
 // Shorts: swipe up / down on the caption area (the video itself belongs to YouTube's player)
 let shy = 0;
 $("#shv").addEventListener("touchstart", e => { shy = e.touches[0].clientY; }, { passive: true });
@@ -1471,7 +1514,7 @@ addEventListener("touchend", () => { if (py == null) return; const go = pd > 120
 
 addEventListener("scroll", () => { if (scrollY < 200) hideNewPill(); else if (S.pending) showNewPill(); }, { passive: true });
 addEventListener("resize", () => renderRight());
-matchMedia("(prefers-color-scheme: dark)").addEventListener("change", e => { if (!LS.getItem("gpulse_theme")) document.documentElement.dataset.theme = e.matches ? "dark" : "light"; });
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", e => { if (!LS.getItem(APP + "_theme")) document.documentElement.dataset.theme = e.matches ? "dark" : "light"; });
 
 /* ================= install (PWA) ================= */
 let deferredInstall = null;
@@ -1481,14 +1524,14 @@ addEventListener("beforeinstallprompt", e => { e.preventDefault(); deferredInsta
 addEventListener("appinstalled", () => { showInstall(false); toast("Installed — open Gauri's Pulse from your home screen"); });
 if ("serviceWorker" in navigator && /^https?:/.test(location.protocol)) navigator.serviceWorker.register("sw.js").catch(() => {});
 const isIOS = /iphone|ipad|ipod/i.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
-if (isIOS && !standalone && !LS.getItem("gpulse_ios_tip")) setTimeout(() => { $("#iosbar").hidden = false; }, 4000);
+if (isIOS && !standalone && !LS.getItem(APP + "_ios_tip")) setTimeout(() => { $("#iosbar").hidden = false; }, 4000);
 
 /* ================= boot ================= */
 { const p = new URLSearchParams(location.search);
   if (TOPIC_NAME[p.get("topic")]) S.topic = p.get("topic");
   if (["saved", "liked"].includes(p.get("view"))) S.view = p.get("view");
   if (FORMATS.some(f => f.id === p.get("format"))) S.format = p.get("format"); }
-{ const t = LS.getItem("gpulse_theme") || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+{ const t = LS.getItem(APP + "_theme") || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
   document.documentElement.dataset.theme = t; $$('meta[name="theme-color"]').forEach(m => m.setAttribute("content", t === "dark" ? "#000000" : "#ffffff")); }
 updateCounts();
 renderRight();

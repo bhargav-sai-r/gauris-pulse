@@ -128,6 +128,20 @@ def parse_feed(raw, src):
     return out
 
 
+def parse_hf(raw, src):
+    """Hugging Face daily papers (JSON API)."""
+    out = []
+    for x in json.loads(raw)[:PER_SOURCE]:
+        paper = x.get("paper", {})
+        out.append({
+            "src": src["id"], "title": x.get("title") or paper.get("title", ""),
+            "link": "https://huggingface.co/papers/" + paper.get("id", ""), "date": x.get("publishedAt", ""),
+            "img": x.get("thumbnail", ""), "text": (x.get("summary") or paper.get("summary", ""))[:500],
+            "score": int(paper.get("upvotes") or 0), "scoreLabel": "upvotes",
+        })
+    return out
+
+
 def parse_yt(raw, src):
     """YouTube channel feed: videos and Shorts, with view counts. Shorts link to /shorts/<id>."""
     root = ET.fromstring(raw)
@@ -215,13 +229,15 @@ def scrape(src):
     for attempt in ("direct", "plain-ua", "rss2json"):
         try:
             if attempt == "rss2json":
+                if src.get("type") == "hf":
+                    break
                 items = via_rss2json(src)
                 if src.get("kind") == "yt":
                     items = [yt_item(src, i["title"], i["link"], m.group(1), i["date"], i["text"])
                              for i in items if (m := YT_ID.search(i["link"]))]
             else:
                 raw = get(src["url"], ua=None if attempt == "direct" else "Mozilla/5.0")
-                items = parse_yt(raw, src) if src.get("kind") == "yt" else parse_feed(raw, src)
+                items = parse_yt(raw, src) if src.get("kind") == "yt" else parse_hf(raw, src) if src.get("type") == "hf" else parse_feed(raw, src)
             if "news.google.com" in src["url"]:
                 items = tidy_google_news(items)
             if items:
@@ -285,6 +301,13 @@ def drop_brand_images(items):
 
 def enrich(items, prev_items):
     for i in items:
+        m = re.search(r"Points:\s*(\d+)", i.get("text", ""))   # Hacker News: points / comments live in the description
+        if m:
+            i["score"], i["scoreLabel"] = int(m.group(1)), "points"
+            c = re.search(r"# Comments:\s*(\d+)", i["text"])
+            if c:
+                i["comments"] = int(c.group(1))
+            i["text"] = re.sub(r"Article URL:.*$", "", i["text"], flags=re.S).strip()
         if i.get("kind") not in ("video", "short"):
             i["img"] = clean_img(i.get("img", ""))
     drop_brand_images(items)
