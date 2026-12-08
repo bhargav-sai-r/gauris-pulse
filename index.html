@@ -986,7 +986,8 @@ function reshuffle() {
   S.olderStart = S.order.length;
   S.order.push(...older.sort((a, b) => b.date - a.date));
   S.top = q ? [] : keep.filter(i => age(i) < 36 * H && (coverage(i) > 1 || i.score >= 100000 || age(i) < 4 * H))
-    .sort((a, b) => heat(b) - heat(a)).slice(0, 10);
+    .sort((a, b) => heat(b) - heat(a));
+  { const per = {}; S.top = S.top.filter(i => S.topic !== "all" || (per[SRC[i.src].topic] = (per[SRC[i.src].topic] || 0) + 1) <= 2).slice(0, 10); }   // at most 2 per topic in For you
   S.shown = 0; S.pending = 0;
 }
 
